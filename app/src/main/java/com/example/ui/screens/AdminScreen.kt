@@ -101,7 +101,7 @@ fun AdminScreen(
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
-    var selectedPlan by remember { mutableStateOf(LicenseDuration.DAYS_7) }
+    var selectedPlan by remember { mutableStateOf(LicenseDuration.DAY_7) }
     var maxDevices by rememberSaveable { mutableIntStateOf(2) }
     var buyerNote by rememberSaveable { mutableStateOf("") }
 
