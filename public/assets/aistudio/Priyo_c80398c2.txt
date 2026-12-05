@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+# =====================================================
+#   PRIYO MAIL — Email + OTP Auto Receive
+#   Simple Standalone Tool
+#   Developer: Jubayer
+# =====================================================
+
+import requests
+import re
+import json
+import time
+import sys
+
+try:
+    from colorama import Fore, Style, init as colorama_init
+    colorama_init(autoreset=True)
+except ImportError:
+    import os
+    os.system("pip install colorama")
+    from colorama import Fore, Style, init as colorama_init
+    colorama_init(autoreset=True)
+
+
+# ==================== COLORS ====================
+C = Fore.CYAN + Style.BRIGHT
+G = Fore.GREEN + Style.BRIGHT
+Y = Fore.YELLOW + Style.BRIGHT
+R = Fore.RED + Style.BRIGHT
+M = Fore.MAGENTA + Style.BRIGHT
+W = Fore.WHITE + Style.BRIGHT
+DIM = Style.DIM
+RESET = Style.RESET_ALL
+
+
+# ==================== PRIYO MAIL CLIENT ====================
+class PriyoMail:
+    BASE_URL = "https://priyo.email"
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/122.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        })
+        self.csrf = ""
+        self.snapshots = {
+            "random": "",
+            "change": "",
+            "inbox": "",
+        }
+        self.email = ""
+
+    # ========== GET HOMEPAGE (CSRF + Snapshots) ==========
+    def _load_homepage(self):
+        try:
+            r = self.session.get(self.BASE_URL + "/", timeout=15)
+
+            # CSRF
+            csrf_match = re.search(r'csrf=["\']([^"\']+)["\']', r.text)
+            if csrf_match:
+                self.csrf = csrf_match.group(1)
+
+            # Snapshots
+            for s in re.findall(r'wire:snapshot=["\']([^"\']+)["\']', r.text):
+                decoded = s.replace('&quot;', '"').replace('&amp;', '&')
+                try:
+                    parsed = json.loads(decoded)
+                    name = parsed.get("memo", {}).get("name", "")
+
+                    if "random-account" in name:
+                        self.snapshots["random"] = decoded
+                    elif "change-account" in name:
+                        self.snapshots["change"] = decoded
+                    elif "inbox-message" in name:
+                        self.snapshots["inbox"] = decoded
+                        email = parsed.get("data", {}).get("email", "")
+                        if email:
+                            self.email = email
+                except Exception:
+                    pass
+
+            return True
+        except Exception as e:
+            print(f"{R}  ❌ Homepage load failed: {e}{RESET}")
+            return False
+
+    # ========== POST LIVE WIRE UPDATE ==========
+    def _livewire_post(self, payload):
+        headers = {
+            "Content-Type": "application/json",
+            "x-livewire": "1",
+            "origin": self.BASE_URL,
+            "referer": self.BASE_URL + "/",
+        }
+        try:
+            r = self.session.post(
+                self.BASE_URL + "/livewire/update",
+                json=payload,
+                headers=headers,
+                timeout=15,
+            )
+            return r.json()
+        except Exception as e:
+            print(f"{R}  ❌ Livewire error: {e}{RESET}")
+            return {}
+
+    # ========== CREATE EMAIL (random) ==========
+    def create_email(self):
+        if not self._load_homepage():
+            return None
+
+        if not self.snapshots["random"]:
+            print(f"{R}  ❌ random-account snapshot not found{RESET}")
+            return None
+
+        payload = {
+            "_token": self.csrf,
+            "components": [
+                {
+                    "snapshot": self.snapshots["random"],
+                    "updates": {},
+                    "calls": [{
+                        "method": "random",
+                        "params": [],
+                        "metadata": {},
+                    }],
+                },
+            ],
+        }
+        self._livewire_post(payload)
+
+        # Re-load to get the actual email
+        self._load_homepage()
+
+        return self.email if self.email else None
+
+    # ========== SET CUSTOM EMAIL (username@domain) ==========
+    def set_custom_email(self, full_email):
+        if not self._load_homepage():
+            return None
+
+        if "@" not in full_email:
+            return None
+
+        username, domain = full_email.split("@", 1)
+
+        payload = {
+            "_token": self.csrf,
+            "components": [
+                {
+                    "snapshot": self.snapshots["change"],
+                    "updates": {
+                        "username": username.strip(),
+                        "domain": domain.strip(),
+                    },
+                    "calls": [{
+                        "method": "changeEmailAddress",
+                        "params": [],
+                        "metadata": {},
+                    }],
+                },
+            ],
+        }
+        self._livewire_post(payload)
+        self._load_homepage()
+
+        return self.email or full_email
+
+    # ========== FETCH INBOX ==========
+    def fetch_messages(self):
+        if not self.snapshots["inbox"]:
+            return []
+
+        payload = {
+            "_token": self.csrf,
+            "components": [
+                {
+                    "snapshot": self.snapshots["inbox"],
+                    "updates": {},
+                    "calls": [{
+                        "method": "__dispatch",
+                        "params": ["fetchMessages", {}],
+                        "metadata": {},
+                    }],
+                },
+            ],
+        }
+
+        data = self._livewire_post(payload)
+
+        # Update snapshot
+        if data.get("components"):
+            new_snap = data["components"][0].get("snapshot")
+            if new_snap:
+                self.snapshots["inbox"] = new_snap
+
+        # Extract messages
+        messages = []
+        try:
+            parsed = json.loads(self.snapshots["inbox"])
+            raw = parsed.get("data", {}).get("messages", [])
+
+            if raw and isinstance(raw, list):
+                for item in raw[0] if raw else []:
+                    obj = None
+                    if isinstance(item, list) and item and isinstance(item[0], dict):
+                        obj = item[0]
+                    elif isinstance(item, dict):
+                        obj = item
+
+                    if obj and "id" in obj:
+                        messages.append({
+                            "id": str(obj["id"]),
+                            "subject": str(obj.get("subject", "")),
+                            "from": str(obj.get("sender_name", "")) + " <" + str(obj.get("sender_email", "")) + ">",
+                            "body": str(obj.get("content", "") or obj.get("body", "")),
+                        })
+        except Exception:
+            pass
+
+        return messages
+
+    # ========== WAIT FOR OTP ==========
+    def wait_for_otp(self, max_attempts=30, delay=2, on_tick=None):
+        otp_pattern = r"\b(\d{6})\b"
+
+        for attempt in range(1, max_attempts + 1):
+            messages = self.fetch_messages()
+
+            for msg in messages:
+                text = f"{msg.get('subject', '')} {msg.get('body', '')}"
+                match = re.search(otp_pattern, text)
+                if match:
+                    return match.group(1)
+
+            if on_tick:
+                on_tick(attempt, max_attempts)
+            else:
+                sys.stdout.write(f"\r  {Y}[Poll {attempt}/{max_attempts}] Checking inbox...{RESET}")
+                sys.stdout.flush()
+
+            time.sleep(delay)
+
+        return None
+
+
+# ==================== INTERACTIVE TOOL ====================
+def clear():
+    import os
+    os.system("clear")
+
+
+def show_header():
+    clear()
+    print(f"{C}")
+    print("    ██╗  ██╗██╗   ██╗███╗   ██╗████████╗███████╗██████╗ ")
+    print("    ██║  ██║██║   ██║████╗  ██║╚══██╔══╝██╔════╝██╔══██╗")
+    print("    ███████║██║   ██║██╔██╗ ██║   ██║   █████╗  ██████╔╝")
+    print("    ██╔══██║██║   ██║██║╚██╗██║   ██║   ██╔══╝  ██╔══██╗")
+    print("    ██║  ██║╚██████╔╝██║ ╚████║   ██║   ███████╗██║  ██║")
+    print("    ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═══╝   ╚═╝   ╚══════╝╚═╝  ╚═╝")
+    print(f"{RESET}")
+    print(f"{M}         ───  PRIYO MAIL — Email + OTP Tool  ───{RESET}")
+    print(f"{Y}         Developer: Jubayer{RESET}")
+    print(f"{C}    ═══════════════════════════════════════════════════{RESET}")
+    print()
+
+
+def print_email_box(email):
+    print()
+    print(f"{G}  ╔══════════════════════════════════════════════════╗{RESET}")
+    print(f"{G}  ║  📧  YOUR EMAIL                                  ║{RESET}")
+    print(f"{G}  ╠══════════════════════════════════════════════════╣{RESET}")
+    print(f"{G}  ║{RESET}  {W}{email.ljust(48)}{RESET}  {G}║{RESET}")
+    print(f"{G}  ╚══════════════════════════════════════════════════╝{RESET}")
+    print()
+
+
+def print_otp_box(otp):
+    print()
+    print(f"{G}  ╔══════════════════════════════════════════════════╗{RESET}")
+    print(f"{G}  ║  🔐  OTP RECEIVED                                ║{RESET}")
+    print(f"{G}  ╠══════════════════════════════════════════════════╣{RESET}")
+    print(f"{G}  ║{RESET}       {C}█████  {otp}  █████{RESET}                   {G}║{RESET}")
+    print(f"{G}  ╚══════════════════════════════════════════════════╝{RESET}")
+    print()
+
+
+def menu_main():
+    while True:
+        show_header()
+
+        print(f"{Y}  CHOOSE OPTION:{RESET}")
+        print()
+        print(f"    {G}[1]{RESET}  📧  Get New Random Email")
+        print(f"    {G}[2]{RESET}  ✏️   Set Custom Email (username@domain)")
+        print(f"    {G}[3]{RESET}  📩  Fetch Inbox Now")
+        print(f"    {G}[4]{RESET}  🔐  Wait for OTP (Auto)")
+        print(f"    {G}[5]{RESET}  📋  Show Available Domains")
+        print(f"    {R}[0]{RESET}  🚪  Exit")
+        print()
+
+        try:
+            choice = input(f"{G}  ➤  {RESET}").strip()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return
+
+        if choice == "0":
+            print(f"\n{G}  👋 Goodbye!{RESET}\n")
+            return
+
+        elif choice == "1":
+            get_random_email()
+
+        elif choice == "2":
+            set_custom_email_menu()
+
+        elif choice == "3":
+            fetch_inbox_menu()
+
+        elif choice == "4":
+            wait_otp_menu()
+
+        elif choice == "5":
+            show_domains()
+
+        else:
+            print(f"{R}  ❌ Invalid option{RESET}")
+            time.sleep(1)
+
+
+def get_random_email():
+    print(f"\n{Y}  ⏳ Creating random email...{RESET}\n")
+
+    client = PriyoMail()
+    email = client.create_email()
+
+    if email:
+        print_email_box(email)
+        print(f"{DIM}  💾 Saving session for OTP receive...{RESET}")
+
+        # Ask: wait for OTP?
+        try:
+            ans = input(f"\n{G}  Wait for OTP now? (y/n) [n]:{RESET} ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            ans = "n"
+
+        if ans == "y":
+            print(f"\n{Y}  📩 Waiting for OTP (max 60s)...{RESET}\n")
+            otp = client.wait_for_otp(max_attempts=30, delay=2)
+
+            if otp:
+                print_otp_box(otp)
+            else:
+                print(f"\n{R}  ❌ No OTP received in time{RESET}\n")
+
+        input(f"{DIM}  ⏸  Press ENTER to continue...{RESET}")
+    else:
+        print(f"\n{R}  ❌ Failed to create email{RESET}\n")
+        input(f"{DIM}  ⏸  Press ENTER...{RESET}")
+
+
+def set_custom_email_menu():
+    print(f"\n{Y}  Available domains:{RESET}")
+    domains = [
+        "dpl.ovh", "teligmail.site", "priyomail.org", "priyomail.in",
+        "idf.ovh", "frm.ovh", "bdm.ovh", "kpl.ovh", "maild.site",
+        "sgm.ovh", "usm.ovh", "oku.ovh", "priyo.ovh", "mailf.site",
+        "kanonmail.com", "priyomail.top", "priyomail.nl",
+    ]
+    for i in range(0, len(domains), 3):
+        row = domains[i:i+3]
+        line = "  "
+        for d in row:
+            line += f"{G}{d.ljust(22)}{RESET}"
+        print(line)
+
+    print()
+    try:
+        user = input(f"{G}  Username (a-z, 0-9): {RESET}").strip().lower()
+        domain = input(f"{G}  Domain (from above): {RESET}").strip()
+    except (KeyboardInterrupt, EOFError):
+        return
+
+    if not user or not domain:
+        print(f"{R}  ❌ Both required{RESET}")
+        time.sleep(1)
+        return
+
+    full_email = f"{user}@{domain}"
+    print(f"\n{Y}  ⏳ Setting email: {full_email}...{RESET}\n")
+
+    client = PriyoMail()
+    result = client.set_custom_email(full_email)
+
+    if result:
+        print_email_box(result)
+
+        try:
+            ans = input(f"\n{G}  Wait for OTP now? (y/n) [n]:{RESET} ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            ans = "n"
+
+        if ans == "y":
+            print(f"\n{Y}  📩 Waiting for OTP (max 60s)...{RESET}\n")
+            otp = client.wait_for_otp(max_attempts=30, delay=2)
+            if otp:
+                print_otp_box(otp)
+            else:
+                print(f"\n{R}  ❌ No OTP received in time{RESET}\n")
+
+        input(f"{DIM}  ⏸  Press ENTER to continue...{RESET}")
+    else:
+        print(f"\n{R}  ❌ Failed to set email{RESET}\n")
+        input(f"{DIM}  ⏸  Press ENTER...{RESET}")
+
+
+def fetch_inbox_menu():
+    print(f"\n{Y}  Enter your Priyo email:{RESET}")
+    try:
+        email = input(f"{G}  ➤  {RESET}").strip()
+    except (KeyboardInterrupt, EOFError):
+        return
+
+    if not email:
+        return
+
+    print(f"\n{Y}  ⏳ Fetching inbox for {email}...{RESET}\n")
+
+    client = PriyoMail()
+    client.email = email
+    client._load_homepage()
+
+    messages = client.fetch_messages()
+
+    if not messages:
+        print(f"{Y}  📭 No messages yet{RESET}\n")
+    else:
+        print(f"{G}  📬 {len(messages)} message(s) found:{RESET}\n")
+        for i, msg in enumerate(messages, 1):
+            print(f"  {C}[{i}]{RESET}  {W}{msg['subject'][:50]}{RESET}")
+            print(f"       {DIM}From: {msg['from'][:60]}{RESET}")
+            body_preview = msg['body'][:150].replace("\n", " ")
+            print(f"       {DIM}{body_preview}{RESET}")
+            print()
+
+    input(f"{DIM}  ⏸  Press ENTER to continue...{RESET}")
+
+
+def wait_otp_menu():
+    print(f"\n{Y}  Enter Priyo email (already created):{RESET}")
+    try:
+        email = input(f"{G}  ➤  {RESET}").strip()
+    except (KeyboardInterrupt, EOFError):
+        return
+
+    if not email:
+        return
+
+    print(f"\n{Y}  📩 Waiting for OTP (max 60s)...{RESET}\n")
+
+    client = PriyoMail()
+    client.email = email
+    client._load_homepage()
+
+    otp = client.wait_for_otp(max_attempts=30, delay=2)
+
+    if otp:
+        print()
+        print_otp_box(otp)
+    else:
+        print(f"\n{R}  ❌ No OTP received in time{RESET}\n")
+
+    input(f"{DIM}  ⏸  Press ENTER to continue...{RESET}")
+
+
+def show_domains():
+    domains = [
+        "usm.ovh", "insgrmail.site", "auth2fa.com", "priyomail.org",
+        "priyo.edu.pl", "teligmail.site", "timail.site", "tmre.site",
+        "pkmail.site", "priyomail.nl", "dpl.ovh", "idf.ovh", "frm.ovh",
+        "bdm.ovh", "mpk.ovh", "kpl.ovh", "iplv.ovh", "priyo-mail.com",
+        "priyomail.top", "priyomail.in", "kanonmail.com", "priyomail.site",
+        "oky.ovh", "priyomail.us", "priyomail.ovh", "priyo.ovh",
+        "ukm.ovh", "oku.ovh", "sgm.ovh", "maild.site", "mailf.site",
+        "mailio.site", "mailn.site", "mailp.site", "temptomail.org",
+        "priyoemail.site", "okymail.site", "pmail.site", "mailtelig.site",
+        "teliemail.site", "dv2.host", "dple.top", "lotari.top",
+        "priyop.top", "priyor.biz", "priyor.top", "sgmo.top",
+        "tplo.top", "priyotv.one", "bpl.ovh", "mailp.org",
+    ]
+
+    print(f"\n{G}  🌐 Available Domains ({len(domains)}):{RESET}\n")
+    for i, d in enumerate(domains, 1):
+        print(f"  {Y}{i:3}.{RESET}  {W}{d}{RESET}")
+        if i % 3 == 0:
+            print()
+
+    print()
+    input(f"{DIM}  ⏸  Press ENTER to continue...{RESET}")
+
+
+# ==================== MAIN ====================
+if __name__ == "__main__":
+    try:
+        menu_main()
+    except KeyboardInterrupt:
+        print(f"\n\n{Y}  👋 Interrupted by user{RESET}\n")

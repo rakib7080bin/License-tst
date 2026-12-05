@@ -1,0 +1,220 @@
+Acha shuno tmi arekta temp mail add kore deo tool a 
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Temp.tf — Complete Logic (Email Create + Inbox Fetch + OTP)
+Single-file implementation.
+"""
+
+import re
+import time
+from typing import Optional, List, Dict
+
+import httpx
+
+
+# ═══════════════════════════════════════════════════════════
+#   CONFIG
+# ═══════════════════════════════════════════════════════════
+
+TEMPTF_BASE = "https://temp.tf"
+
+TEMPTF_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Linux; Android 12; itel S665L Build/SP1A.210812.016) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.8010.39 "
+        "Mobile Safari/537.36"
+    ),
+    "Accept-Encoding": "gzip, deflate, br, zstd",
+    "sec-ch-ua-platform": '"Android"',
+    "sec-ch-ua": '"Android WebView";v="153", "Not_A Brand";v="8", "Chromium";v="153"',
+    "sec-ch-ua-mobile": "?1",
+    "X-Requested-With": "mark.via.gp",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Dest": "empty",
+    "Referer": "https://temp.tf/",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+OTP_MAX_ATTEMPTS = 25
+OTP_CHECK_INTERVAL = 2      # প্রথম ১০ বার ২ সেকেন্ড
+OTP_CHECK_INTERVAL_SLOW = 3 # তারপর ৩ সেকেন্ড
+
+
+# ═══════════════════════════════════════════════════════════
+#   OTP EXTRACT — ৭টা pattern
+# ═══════════════════════════════════════════════════════════
+
+OTP_PATTERNS = [
+    r"Confirmation code[:\s]*<[^>]*>?\s*(\d{6})",
+    r">\s*(\d{6})\s*<[^>]*>\s*</",
+    r"letter-spacing:\s*2px;[^>]*>\s*(\d{6})",
+    r"font-size:\s*2[0-9]px[^>]*>\s*(\d{6})",
+    r"Confirm.*?(\d{6})",
+    r"code[:\s]+(\d{6})",
+    r"\b(\d{6})\b",
+]
+
+
+def extract_otp_from_emails(emails: List[Dict]) -> tuple:
+    """
+    Email list থেকে OTP extract করে।
+    Returns: (otp_code_or_None, is_checkpoint_bool)
+    """
+    for em in emails:
+        body = f"{em.get('body', '')}"
+        subj = em.get("subject", "")
+
+        # Checkpoint detect
+        if "Confirm that you're human" in body or "Action needed" in subj:
+            return None, True
+
+        # OTP pattern try
+        for p in OTP_PATTERNS:
+            m = re.search(p, body)
+            if m:
+                return m.group(1), False
+
+    return None, False
+
+
+# ═══════════════════════════════════════════════════════════
+#   STEP 1: EMAIL CREATE
+# ═══════════════════════════════════════════════════════════
+
+def temptf_create() -> Optional[Dict]:
+    """
+    Temp.tf থেকে নতুন email তৈরি করে।
+    Returns: {"email": "...", "token": email} or None
+    """
+    print("[TEMP.TF] 📡 Requesting new email...", flush=True)
+
+    try:
+        with httpx.Client(timeout=20) as c:
+            r = c.get(
+                "https://temp.tf/api/account?providers=high.edu.pl&dot=0&plus=0",
+                headers=TEMPTF_HEADERS
+            )
+            if r.status_code == 200:
+                d = r.json()
+                if d.get("email") and "@" in d["email"]:
+                    print(f"[TEMP.TF] ✅ Got: {d['email']}", flush=True)
+                    return {
+                        "email": d["email"],
+                        "token": d["email"],   # temp.tf-এ token = email
+                        "provider": "temptf"
+                    }
+    except Exception as e:
+        print(f"[TEMP.TF] ❌ {e}", flush=True)
+
+    return None
+
+
+# ═══════════════════════════════════════════════════════════
+#   STEP 2: INBOX FETCH
+# ═══════════════════════════════════════════════════════════
+
+def temptf_inbox(token: str) -> List[Dict]:
+    """
+    Temp.tf inbox থেকে সব message আনে।
+    token = email (temp.tf-এ)
+    Returns: [{"subject": "...", "body": "..."}, ...]
+    """
+    email = token
+    if not email or "@" not in email:
+        return []
+
+    try:
+        headers = {
+            **TEMPTF_HEADERS,
+            "Content-Type": "application/json",
+            "Origin": "https://temp.tf"
+        }
+        with httpx.Client(timeout=20) as c:
+            r = c.post(
+                "https://temp.tf/api/check",
+                json={"email": email, "wait": False},
+                headers=headers
+            )
+            if r.status_code == 200:
+                d = r.json()
+                if isinstance(d.get("data"), list):
+                    return [
+                        {
+                            "subject": m.get("subject", ""),
+                            "body": m.get("body", "")
+                        }
+                        for m in d["data"]
+                    ]
+    except Exception:
+        pass
+
+    return []
+
+
+# ═══════════════════════════════════════════════════════════
+#   STEP 3: OTP WAIT (sync loop)
+# ═══════════════════════════════════════════════════════════
+
+def temptf_wait_for_otp(email: str,
+                        max_attempts: int = OTP_MAX_ATTEMPTS) -> Dict:
+    """
+    OTP আসা পর্যন্ত poll করে।
+    Returns: {"otp": "...", "checkpoint": False}
+             অথবা {"otp": None, "checkpoint": True} (checkpoint)
+             অথবা {"otp": None, "checkpoint": False} (timeout)
+    """
+    prefix = "OTP POLL/TF"
+    otp = None
+    checkpoint = False
+
+    for attempt in range(max_attempts):
+        print(f"[{prefix}] 🔍 {attempt + 1}/{max_attempts}", flush=True)
+
+        try:
+            emails = temptf_inbox(email)
+        except Exception:
+            emails = []
+
+        otp, checkpoint = extract_otp_from_emails(emails)
+        if otp or checkpoint:
+            break
+
+        # প্রথম ১০ বার ২s, তারপর ৩s
+        wait = OTP_CHECK_INTERVAL if attempt < 10 else OTP_CHECK_INTERVAL_SLOW
+        time.sleep(wait)
+
+    if otp:
+        print(f"[{prefix}] 🎯 OTP: {otp}", flush=True)
+
+    return {"otp": otp, "checkpoint": checkpoint}
+
+
+# ═══════════════════════════════════════════════════════════
+#   USAGE EXAMPLE
+# ═══════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    print("🚀 Temp.tf — Test Run\n")
+
+    # 1. Email create
+    account = temptf_create()
+    if not account:
+        print("❌ Email create failed")
+        exit(1)
+
+    email = account["email"]
+    token = account["token"]
+    print(f"📧 Email: {email}\n")
+
+    # 2. OTP wait
+    print("⏳ Waiting for OTP (max ~60s)...")
+    result = temptf_wait_for_otp(email, max_attempts=25)
+
+    if result["otp"]:
+        print(f"\n🎉 OTP Received: {result['otp']}")
+    elif result["checkpoint"]:
+        print(f"\n⚠️ Checkpoint detected — human verify needed")
+    else:
+        print(f"\n❌ OTP timeout")
