@@ -261,7 +261,7 @@ fun AdminScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        LicenseDuration.entries.forEach { plan ->
+                        LicenseDuration.entries.distinctBy { it.code }.forEach { plan ->
                             val isSelected = selectedPlan == plan
                             FilterChip(
                                 selected = isSelected,
