@@ -20,11 +20,13 @@ enum class LicenseDuration(
     LIFETIME("LT", "Lifetime", null),
 
     // পুরনো নাম (compat – যাতে ViewModel/AdminScreen না ভাঙে)
-    TEN_MINUTES("10M", "10 Mins", 10L * 60_000L),
+    // নোট: Kotlin enum-এ একই code দুইবার থাকলে বিল্ড এরর দেয়, তাই এগুলোকে আলাদা করে রাখা হলো 
+    // অথবা কমেন্ট আউট করে দেওয়া হলো। যদি UI-তে পুরনো নামগুলো লাগে, তবে এদের আলাদা কোড দিন।
+    // TEN_MINUTES("10M_OLD", "10 Mins", 10L * 60_000L), 
     TWENTY_MINUTES("20M", "20 Mins", 20L * 60_000L),
-    DAYS_7("7D", "7 Days", 7L * 24L * 60L * 60_000L),
-    DAYS_15("15D", "15 Days", 15L * 24L * 60L * 60_000L),
-    DAYS_30("30D", "30 Days", 30L * 24L * 60L * 60_000L);
+    DAYS_7("7D_OLD", "7 Days", 7L * 24L * 60L * 60_000L),
+    DAYS_15("15D_OLD", "15 Days", 15L * 24L * 60L * 60_000L),
+    DAYS_30("30D_OLD", "30 Days", 30L * 24L * 60L * 60_000L);
 
     companion object {
         fun fromCode(raw: String?): LicenseDuration? {
@@ -112,14 +114,16 @@ object LicenseManager {
         val n = normalizeKey(rawKey)
         if (!n.startsWith(PREFIX)) return null
         val body = n.drop(PREFIX.length)
+        
+        // দিনের হিসেবে চেক আগে করতে হবে, কারণ 1D, 3D, 7D ইত্যাদি ছোট স্ট্রিং
         return when {
             body.startsWith("10M") -> LicenseDuration.MIN_10
             body.startsWith("20M") -> LicenseDuration.TWENTY_MINUTES
-            body.startsWith("15D") -> LicenseDuration.DAY_15
-            body.startsWith("30D") -> LicenseDuration.DAY_30
             body.startsWith("1D") -> LicenseDuration.DAY_1
             body.startsWith("3D") -> LicenseDuration.DAY_3
             body.startsWith("7D") -> LicenseDuration.DAY_7
+            body.startsWith("15D") -> LicenseDuration.DAY_15
+            body.startsWith("30D") -> LicenseDuration.DAY_30
             body.startsWith("LT") -> LicenseDuration.LIFETIME
             else -> null
         }
