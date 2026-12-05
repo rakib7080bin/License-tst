@@ -120,6 +120,20 @@ private fun AutoTaskAppNavigation() {
             manualAuthUser = firebaseUser
         }
     }
+
+    // ==========================================================
+    // TESTING CODE: Force skip Google Login (Added here)
+    // ==========================================================
+    LaunchedEffect(Unit) {
+        testAuthUserOverride.value = AuthenticatedUser(
+            uid = "test-user-123",
+            email = "test@local.dev",
+            emailVerified = true,
+            displayName = "Test User"
+        )
+    }
+    // ==========================================================
+
     val testUser by testAuthUserOverride.collectAsStateWithLifecycle()
     val activeUser = testUser ?: firebaseUser ?: manualAuthUser
 
