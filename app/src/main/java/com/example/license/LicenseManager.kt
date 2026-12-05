@@ -16,7 +16,14 @@ enum class LicenseDuration(
     DAY_7("7D", "7 Days", 7L * 24L * 60L * 60_000L),
     DAY_15("15D", "15 Days", 15L * 24L * 60L * 60_000L),
     DAY_30("30D", "30 Days", 30L * 24L * 60L * 60_000L),
-    LIFETIME("LT", "Lifetime", null);
+    LIFETIME("LT", "Lifetime", null),
+
+    // পুরনো নাম – AdminScreen / LicenseRepository / tests এর জন্য
+    TEN_MINUTES("10M", "10 Mins", 10L * 60_000L),
+    TWENTY_MINUTES("20M", "20 Mins", 20L * 60_000L),
+    DAYS_7("7D", "7 Days", 7L * 24L * 60L * 60_000L),
+    DAYS_15("15D", "15 Days", 15L * 24L * 60L * 60_000L),
+    DAYS_30("30D", "30 Days", 30L * 24L * 60L * 60_000L);
 
     companion object {
         fun fromCode(raw: String?): LicenseDuration? {
@@ -104,11 +111,12 @@ object LicenseManager {
         val body = n.drop(PREFIX.length)
         return when {
             body.startsWith("10M") -> LicenseDuration.MIN_10
+            body.startsWith("20M") -> LicenseDuration.TWENTY_MINUTES
+            body.startsWith("15D") -> LicenseDuration.DAY_15
+            body.startsWith("30D") -> LicenseDuration.DAY_30
             body.startsWith("1D") -> LicenseDuration.DAY_1
             body.startsWith("3D") -> LicenseDuration.DAY_3
             body.startsWith("7D") -> LicenseDuration.DAY_7
-            body.startsWith("15D") -> LicenseDuration.DAY_15
-            body.startsWith("30D") -> LicenseDuration.DAY_30
             body.startsWith("LT") -> LicenseDuration.LIFETIME
             else -> null
         }
