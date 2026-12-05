@@ -10,23 +10,13 @@ enum class LicenseDuration(
     val label: String,
     val durationMs: Long?
 ) {
-    // নতুন নাম
     MIN_10("10M", "10 Minutes", 10L * 60_000L),
     DAY_1("1D", "1 Day", 1L * 24L * 60L * 60_000L),
     DAY_3("3D", "3 Days", 3L * 24L * 60L * 60_000L),
     DAY_7("7D", "7 Days", 7L * 24L * 60L * 60_000L),
     DAY_15("15D", "15 Days", 15L * 24L * 60L * 60_000L),
     DAY_30("30D", "30 Days", 30L * 24L * 60L * 60_000L),
-    LIFETIME("LT", "Lifetime", null),
-
-    // পুরনো নাম (compat – যাতে ViewModel/AdminScreen না ভাঙে)
-    // নোট: Kotlin enum-এ একই code দুইবার থাকলে বিল্ড এরর দেয়, তাই এগুলোকে আলাদা করে রাখা হলো 
-    // অথবা কমেন্ট আউট করে দেওয়া হলো। যদি UI-তে পুরনো নামগুলো লাগে, তবে এদের আলাদা কোড দিন।
-    // TEN_MINUTES("10M_OLD", "10 Mins", 10L * 60_000L), 
-    TWENTY_MINUTES("20M", "20 Mins", 20L * 60_000L),
-    DAYS_7("7D_OLD", "7 Days", 7L * 24L * 60L * 60_000L),
-    DAYS_15("15D_OLD", "15 Days", 15L * 24L * 60L * 60_000L),
-    DAYS_30("30D_OLD", "30 Days", 30L * 24L * 60L * 60_000L);
+    LIFETIME("LT", "Lifetime", null);
 
     companion object {
         fun fromCode(raw: String?): LicenseDuration? {
@@ -36,7 +26,6 @@ enum class LicenseDuration(
     }
 }
 
-/** পুরনো LocalAccountStore / ViewModel এর জন্য দরকার */
 data class StoredLicenseRecord(
     val key: String = "",
     val activatedAtMs: Long = 0L,
@@ -75,7 +64,6 @@ data class LicenseStatus(
     }
 }
 
-/** নতুন Sheet-based সিস্টেমের জন্য */
 data class LocalLicenseRecord(
     val key: String = "",
     val durationCode: String = "",
@@ -114,11 +102,8 @@ object LicenseManager {
         val n = normalizeKey(rawKey)
         if (!n.startsWith(PREFIX)) return null
         val body = n.drop(PREFIX.length)
-        
-        // দিনের হিসেবে চেক আগে করতে হবে, কারণ 1D, 3D, 7D ইত্যাদি ছোট স্ট্রিং
         return when {
             body.startsWith("10M") -> LicenseDuration.MIN_10
-            body.startsWith("20M") -> LicenseDuration.TWENTY_MINUTES
             body.startsWith("1D") -> LicenseDuration.DAY_1
             body.startsWith("3D") -> LicenseDuration.DAY_3
             body.startsWith("7D") -> LicenseDuration.DAY_7
@@ -129,7 +114,6 @@ object LicenseManager {
         }
     }
 
-    /** পুরনো ViewModel যেটা কল করে */
     fun validateKey(
         rawKey: String,
         activatedAtMs: Long,
@@ -141,17 +125,6 @@ object LicenseManager {
                 isValid = false,
                 errorMessage = "Please enter a valid license key."
             )
-        }
-        if (!verifySignature(rawKey) && !verifySignature(normalized)) {
-            // signature fail হলেও duration parse চেষ্টা (পুরনো key format support)
-            val duration = parseDuration(normalized)
-            if (duration == null) {
-                return LicenseStatus(
-                    isValid = false,
-                    key = normalized,
-                    errorMessage = "Invalid or tampered license key."
-                )
-            }
         }
         val duration = parseDuration(normalized)
             ?: return LicenseStatus(
