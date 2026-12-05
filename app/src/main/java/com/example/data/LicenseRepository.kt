@@ -182,13 +182,15 @@ open class LicenseRepository(
             require(keyCode.length in 8..64) { "Invalid key length." }
             val boundedDevices = maxDevices.coerceIn(1, 10).toLong()
             val durationDays = when (duration) {
-                LicenseDuration.DAYS_7 -> 7L
-                LicenseDuration.DAYS_15 -> 15L
-                LicenseDuration.DAYS_30 -> 30L
-                LicenseDuration.TEN_MINUTES,
-                LicenseDuration.TWENTY_MINUTES,
-                LicenseDuration.LIFETIME -> 0L
-            }
+    LicenseDuration.DAYS_7, LicenseDuration.DAY_7 -> 7L
+    LicenseDuration.DAYS_15, LicenseDuration.DAY_15 -> 15L
+    LicenseDuration.DAYS_30, LicenseDuration.DAY_30 -> 30L
+    LicenseDuration.DAY_1 -> 1L
+    LicenseDuration.DAY_3 -> 3L
+    LicenseDuration.TEN_MINUTES, LicenseDuration.MIN_10,
+    LicenseDuration.TWENTY_MINUTES,
+    LicenseDuration.LIFETIME -> 0L
+}
             val cleanNote = note.trim().take(120).ifBlank { null }
             val payload = mapOf(
                 "keyCode" to keyCode,
