@@ -59,7 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.auth.AuthenticatedUser
-import com.example.data.CloudLicense
+import com.example.data.SheetLicenseRepository
 import com.example.license.LicenseDuration
 import com.example.model.TelegramChannelConfig
 import com.example.model.UiState
@@ -89,7 +89,7 @@ fun AdminScreen(
     currentUser: AuthenticatedUser,
     generatedKey: String?,
     notice: Pair<String, Boolean>?,
-    issuedLicensesState: UiState<List<CloudLicense>>,
+    issuedLicensesState: UiState<List<SheetLicenseRepository.RemoteKey>>,
     telegramConfig: TelegramChannelConfig,
     onGenerateKey: (LicenseDuration, Int, String) -> String,
     onActivateKey: (String) -> Boolean,
@@ -503,7 +503,7 @@ fun AdminScreen(
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
                                             Text(
-                                                text = lic.keyCode,
+                                                text = lic.key,
                                                 style = MaterialTheme.typography.bodySmall.copy(
                                                     fontFamily = FontFamily.Monospace,
                                                     fontWeight = FontWeight.Bold
@@ -526,9 +526,8 @@ fun AdminScreen(
                                             }
                                         }
                                         val metaLine = buildString {
-                                            append("Devices: ${lic.boundDeviceIds.size}/${lic.maxDevices}")
-                                            if (lic.ownerEmail.isNotBlank()) append(" • ${lic.ownerEmail}")
-                                            if (!lic.note.isNullOrBlank()) append(" • ${lic.note}")
+                                            append("Devices: ${lic.devices.size}/${lic.maxDevices}")
+                                            if (lic.note.isNotBlank()) append(" • ${lic.note}")
                                         }
                                         Text(
                                             text = metaLine,
@@ -539,7 +538,7 @@ fun AdminScreen(
                                         )
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             OutlinedButton(
-                                                onClick = { clipboard.setText(AnnotatedString(lic.keyCode)) },
+                                                onClick = { clipboard.setText(AnnotatedString(lic.key)) },
                                                 shape = RoundedCornerShape(8.dp),
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                             ) {
@@ -547,7 +546,7 @@ fun AdminScreen(
                                             }
                                             if (lic.status != "revoked") {
                                                 OutlinedButton(
-                                                    onClick = { onRevokeLicense(lic.keyCode) },
+                                                    onClick = { onRevokeLicense(lic.key) },
                                                     shape = RoundedCornerShape(8.dp),
                                                     colors = ButtonDefaults.outlinedButtonColors(
                                                         contentColor = AmberSecondary
@@ -558,7 +557,7 @@ fun AdminScreen(
                                                 }
                                             }
                                             OutlinedButton(
-                                                onClick = { onDeleteLicense(lic.keyCode) },
+                                                onClick = { onDeleteLicense(lic.key) },
                                                 shape = RoundedCornerShape(8.dp),
                                                 colors = ButtonDefaults.outlinedButtonColors(
                                                     contentColor = Color(0xFFFCA5A5)
