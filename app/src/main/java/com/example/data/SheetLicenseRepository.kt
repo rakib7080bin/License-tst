@@ -22,7 +22,7 @@ class SheetLicenseRepository(private val context: Context) {
         private const val TAG = "SheetLicense"
 
         // <<< এখানে আপনার Apps Script Web App URL বসাবেন >>>
-        const val SHEET_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbwUZIqwof943eo9R5O3hIkJBxhoBE6g0CZPdnIRGwtx7V7tRMY6gpaggKb2MTxXAmWegw/exec"
+        const val SHEET_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbybsrHamDHxBiwTQ1ZJAJ39jdDfDl2LpDZEikLAysZMw97jzCLBoE8A0EBXivJ8MAUL/exec"
 
         private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
     }
