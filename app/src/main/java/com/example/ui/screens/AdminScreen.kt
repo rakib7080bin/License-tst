@@ -102,7 +102,7 @@ fun AdminScreen(
 ) {
     val clipboard = LocalClipboardManager.current
     var selectedPlan by remember { mutableStateOf(LicenseDuration.DAY_7) }
-    var maxDevices by rememberSaveable { mutableIntStateOf(2) }
+    var maxDevices by rememberSaveable { mutableIntStateOf(1) }
     var buyerNote by rememberSaveable { mutableStateOf("") }
 
     var tgTitle by rememberSaveable(telegramConfig.channelTitle) { mutableStateOf(telegramConfig.channelTitle) }
@@ -518,7 +518,7 @@ fun AdminScreen(
                                                 shape = RoundedCornerShape(8.dp)
                                             ) {
                                                 Text(
-                                                    text = "${lic.plan} • ${lic.status.uppercase()}",
+                                                    text = "${lic.duration} • ${lic.status.uppercase()}",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = badgeText,
                                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
