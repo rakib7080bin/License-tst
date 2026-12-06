@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.license.LocalLicenseRecord
 import com.example.model.Country2Fa
 import com.example.model.SavedAccountRecord
 import kotlinx.coroutines.flow.Flow
@@ -28,6 +29,7 @@ class LocalAccountStore(private val context: Context) {
         val ACTIVE_LICENSE_KEY = stringPreferencesKey("active_license_key")
         val ACTIVE_LICENSE_AT = stringPreferencesKey("active_license_at")
         val LICENSE_HISTORY_JSON = stringPreferencesKey("license_history_json")
+        val LICENSE_RECORD_JSON = stringPreferencesKey("license_record_json_v2")
         val MAIL_PROXY_ENABLED = booleanPreferencesKey("mail_proxy_enabled")
     }
 
@@ -49,6 +51,11 @@ class LocalAccountStore(private val context: Context) {
 
     val mailProxyEnabled: Flow<Boolean> = context.autoTaskDataStore.data.map { prefs ->
         prefs[Keys.MAIL_PROXY_ENABLED] ?: false
+    }
+
+
+    val localLicenseRecord: Flow<LocalLicenseRecord?> = context.autoTaskDataStore.data.map { prefs ->
+        parseLocalLicense(prefs[Keys.LICENSE_RECORD_JSON])
     }
 
     val activeLicenseRecord: Flow<com.example.license.StoredLicenseRecord> =
@@ -119,6 +126,23 @@ class LocalAccountStore(private val context: Context) {
             prefs.remove(Keys.ACTIVE_LICENSE_AT)
         }
     }
+
+    suspend fun saveLicenseRecord(record: LocalLicenseRecord) {
+        context.autoTaskDataStore.edit { prefs ->
+            prefs[Keys.LICENSE_RECORD_JSON] = encodeLocalLicense(record)
+            prefs[Keys.ACTIVE_LICENSE_KEY] = record.key
+            prefs[Keys.ACTIVE_LICENSE_AT] = record.activatedAtMs.toString()
+        }
+    }
+
+    suspend fun clearLicenseRecord() {
+        context.autoTaskDataStore.edit { prefs ->
+            prefs.remove(Keys.LICENSE_RECORD_JSON)
+            prefs.remove(Keys.ACTIVE_LICENSE_KEY)
+            prefs.remove(Keys.ACTIVE_LICENSE_AT)
+        }
+    }
+
 
     suspend fun upsertSavedAccount(record: SavedAccountRecord) {
         context.autoTaskDataStore.edit { prefs ->
