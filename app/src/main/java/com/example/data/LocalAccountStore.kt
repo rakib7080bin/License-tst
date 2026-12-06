@@ -166,6 +166,47 @@ class LocalAccountStore(private val context: Context) {
         }
     }
 
+
+    private fun parseLocalLicense(raw: String?): LocalLicenseRecord? {
+        if (raw.isNullOrBlank()) return null
+        return try {
+            val o = JSONObject(raw)
+            LocalLicenseRecord(
+                key = o.optString("key"),
+                durationCode = o.optString("durationCode"),
+                activatedAtMs = o.optLong("activatedAtMs", 0L),
+                expiresAtMs = if (o.has("expiresAtMs") && !o.isNull("expiresAtMs")) {
+                    o.optLong("expiresAtMs")
+                } else {
+                    null
+                },
+                maxDevices = 1,
+                deviceId = o.optString("deviceId"),
+                lastOnlineCheckMs = o.optLong("lastOnlineCheckMs", 0L),
+                serverStatus = o.optString("serverStatus", "active")
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun encodeLocalLicense(record: LocalLicenseRecord): String {
+        return JSONObject().apply {
+            put("key", record.key)
+            put("durationCode", record.durationCode)
+            put("activatedAtMs", record.activatedAtMs)
+            if (record.expiresAtMs != null) {
+                put("expiresAtMs", record.expiresAtMs)
+            } else {
+                put("expiresAtMs", JSONObject.NULL)
+            }
+            put("maxDevices", 1)
+            put("deviceId", record.deviceId)
+            put("lastOnlineCheckMs", record.lastOnlineCheckMs)
+            put("serverStatus", record.serverStatus)
+        }.toString()
+    }
+
     private fun parseLicenseHistory(raw: String): Map<String, Long> {
         return try {
             val obj = JSONObject(raw)
