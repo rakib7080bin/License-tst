@@ -15,17 +15,15 @@ import com.example.auth.AuthenticatedUser
 import com.example.automation.TabThreadPool
 import com.example.automation.TempMailClient
 import com.example.automation.WebViewAutomationEngine
-import com.example.data.CloudActivationResult
-import com.example.data.CloudLicense
-import com.example.data.CloudLicenseState
-import com.example.data.LicenseRepository
 import com.example.data.LocalAccountStore
+import com.example.data.SheetLicenseRepository
 import com.example.data.TelegramConfigRepository
 import com.example.extensions.ExtensionManager
 import com.example.extensions.InstalledExtension
 import com.example.license.LicenseDuration
 import com.example.license.LicenseManager
 import com.example.license.LicenseStatus
+import com.example.license.LocalLicenseRecord
 import com.example.license.StoredLicenseRecord
 import com.example.model.AutomationLogEntry
 import com.example.model.AutomationStep
@@ -34,7 +32,6 @@ import com.example.model.RunnerTabUiState
 import com.example.model.SavedAccountRecord
 import com.example.model.TelegramChannelConfig
 import com.example.model.UiState
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -67,8 +64,10 @@ class MainViewModel(
     private val localAccountStore: LocalAccountStore,
     val extensionManager: ExtensionManager,
     val currentUser: AuthenticatedUser = AuthenticatedUser(),
-    private val licenseRepository: LicenseRepository? = null
+    private val sheetLicenseRepo: SheetLicenseRepository? = null,
+    appContextParam: Context? = null
 ) : ViewModel() {
+
 
     private val _activeTabIndex = MutableStateFlow(0)
     val activeTabIndex: StateFlow<Int> = _activeTabIndex.asStateFlow()
@@ -114,41 +113,19 @@ class MainViewModel(
         )
     }
 
-    private val hasAdminDoc: StateFlow<Boolean> = (
-        licenseRepository?.observeAdminDocExists(currentUser.uid) ?: flowOf(false)
-        ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    // PIN-based admin: tab always visible; actions gated by PIN inside AdminScreen
+    val isAdmin: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
 
-    val isAdmin: StateFlow<Boolean> = hasAdminDoc
-        .map { docExists -> AdminAccessPolicy.isAuthorizedAdmin(currentUser, docExists) }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000),
-            initialValue = AdminAccessPolicy.isAuthorizedAdmin(currentUser, hasAdminDoc = false)
-        )
+    private val _remoteKeys = MutableStateFlow<List<SheetLicenseRepository.RemoteKey>>(emptyList())
+    val remoteKeys: StateFlow<List<SheetLicenseRepository.RemoteKey>> = _remoteKeys.asStateFlow()
 
-    val issuedLicensesState: StateFlow<UiState<List<CloudLicense>>> = isAdmin
-        .flatMapLatest { admin ->
-            val repo = licenseRepository
-            if (!admin || repo == null) {
-                flowOf<UiState<List<CloudLicense>>>(UiState.Success(emptyList()))
-            } else {
-                repo.observeAllLicenses()
-                    .map<List<CloudLicense>, UiState<List<CloudLicense>>> { UiState.Success(it) }
-                    .catch { error ->
-                        val firestoreError = generateSequence(error) { it.cause }
-                            .filterIsInstance<FirebaseFirestoreException>()
-                            .firstOrNull()
-                        if (firestoreError == null && error is CancellationException) throw error
-                        val rootError = firestoreError ?: error
-                        emit(UiState.Error(rootError.localizedMessage ?: "Failed to load issued licenses"))
-                    }
-            }
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000),
-            initialValue = if (AdminAccessPolicy.isAuthorizedAdmin(currentUser)) UiState.Loading else UiState.Success(emptyList())
-        )
+    private val _licenseBusy = MutableStateFlow(false)
+    val licenseBusy: StateFlow<Boolean> = _licenseBusy.asStateFlow()
+
+    val issuedLicensesState: StateFlow<UiState<List<SheetLicenseRepository.RemoteKey>>> =
+        _remoteKeys
+            .map { UiState.Success(it) as UiState<List<SheetLicenseRepository.RemoteKey>> }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState.Success(emptyList()))
 
     val savedPassword: StateFlow<String> = localAccountStore.accountPassword
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
@@ -194,12 +171,13 @@ class MainViewModel(
     private val _isImportingExtension = MutableStateFlow(false)
     val isImportingExtension: StateFlow<Boolean> = _isImportingExtension.asStateFlow()
 
-    private val _activeLicenseRecord = MutableStateFlow(StoredLicenseRecord())
+    private val _licenseNotice = MutableStateFlow<Pair<String, Boolean>?>(null)
+    val licenseNotice: StateFlow<Pair<String, Boolean>?> = _licenseNotice.asStateFlow()
+
     private val _generatedLicenseKey = MutableStateFlow<String?>(null)
     val generatedLicenseKey: StateFlow<String?> = _generatedLicenseKey.asStateFlow()
 
-    private val _licenseNotice = MutableStateFlow<Pair<String, Boolean>?>(null)
-    val licenseNotice: StateFlow<Pair<String, Boolean>?> = _licenseNotice.asStateFlow()
+    private val _localLicense = MutableStateFlow<LocalLicenseRecord?>(null)
 
     private val licenseTickerMs = flow {
         while (true) {
@@ -209,20 +187,20 @@ class MainViewModel(
     }
 
     val licenseStatus: StateFlow<LicenseStatus> = combine(
-        _activeLicenseRecord,
+        _localLicense,
         licenseTickerMs
     ) { record, nowMs ->
-        evaluateLicenseRecord(record, nowMs)
+        LicenseManager.evaluateLocalRecord(record, nowMs)
     }.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
         LicenseStatus(isValid = false, errorMessage = "Activate a valid license key to unlock automation.")
     )
 
-    @Volatile
-    private var hasLocalLicenseOverride = false
-
     init {
+        if (appContextParam != null) {
+            appContext = appContextParam
+        }
         sharedTempMailClient.setProxyEnabled(false)
         viewModelScope.launch {
             extensionManager.ensureDefaultExtensionsSeeded()
@@ -234,7 +212,7 @@ class MainViewModel(
         }
         viewModelScope.launch {
             localAccountStore.mailProxyEnabled
-                .catch { /* preserve default on read error */ }
+                .catch { }
                 .collect { persistedEnabled ->
                     if (!hasLocalProxyOverride) {
                         _mailProxyEnabled.value = persistedEnabled
@@ -245,22 +223,17 @@ class MainViewModel(
                     }
                 }
         }
+        // Load sheet license from disk
         viewModelScope.launch {
-            localAccountStore.activeLicenseRecord
-                .catch { /* preserve current memory state on read error */ }
-                .collect { persisted ->
-                    val current = _activeLicenseRecord.value
-                    if (!hasLocalLicenseOverride) {
-                        _activeLicenseRecord.value = persisted
-                    } else if (persisted.key == current.key && persisted.history.size >= current.history.size) {
-                        _activeLicenseRecord.value = persisted
-                    }
+            localAccountStore.localLicenseRecord
+                .catch { }
+                .collect { rec ->
+                    _localLicense.value = rec
                 }
         }
+        // Auto-stop when license becomes invalid
         viewModelScope.launch {
-            while (isActive) {
-                delay(1_000L)
-                val status = currentLicenseStatus()
+            licenseStatus.collect { status ->
                 if (!status.isValid && _tabStates.value.any { it.isRunning }) {
                     stopAllTabs()
                     val msg = status.errorMessage ?: "License expired — automation stopped."
@@ -269,320 +242,150 @@ class MainViewModel(
                 }
             }
         }
-        val repo = licenseRepository
-        if (repo != null && currentUser.isSignedIn) {
-            viewModelScope.launch {
-                _activeLicenseRecord
-                    .map { it.key.trim() }
-                    .distinctUntilChanged()
-                    .flatMapLatest { activeKey ->
-                        if (activeKey.isBlank()) {
-                            flowOf<CloudLicenseState>(CloudLicenseState.Unavailable("No active license"))
-                        } else {
-                            repo.observeLicenseStatus(
-                                keyCode = activeKey,
-                                deviceId = deviceId,
-                                uid = currentUser.uid
-                            )
-                        }
+        viewModelScope.launch {
+            loadRemoteKeys(LicenseManager.ADMIN_PIN)
+        }
+        // Fast online poll (~2s) so admin revoke hits quickly
+        viewModelScope.launch {
+            while (true) {
+                delay(2000L)
+                val rec = _localLicense.value ?: continue
+                if (rec.key.isBlank()) continue
+                val repo = sheetLicenseRepo ?: continue
+                val result = repo.validateOnline(rec)
+                if (result.record != null) {
+                    _localLicense.value = result.record
+                    localAccountStore.saveLicenseRecord(result.record)
+                    if (result.record.serverStatus.equals("revoked", true)) {
+                        stopAllTabs()
+                        _licenseNotice.value = "License revoked by admin." to true
+                        appendTabLog(_activeTabIndex.value, "License revoked by admin.", isError = true)
                     }
-                    .collect { cloudState ->
-                        when (cloudState) {
-                            is CloudLicenseState.Deleted -> {
-                                revokeLocalLicenseAndStop("License key was deleted by Admin — automation stopped.")
-                            }
-                            is CloudLicenseState.Revoked -> {
-                                revokeLocalLicenseAndStop(cloudState.reason)
-                            }
-                            is CloudLicenseState.Valid,
-                            is CloudLicenseState.Unavailable -> Unit
-                        }
-                    }
+                }
             }
         }
     }
 
     private suspend fun revokeLocalLicenseAndStop(reason: String) {
         stopAllTabs()
-        hasLocalLicenseOverride = true
-        val prev = _activeLicenseRecord.value
-        _activeLicenseRecord.value = StoredLicenseRecord(history = prev.history)
+        _localLicense.value = null
         _licenseNotice.value = reason to true
         appendTabLog(_activeTabIndex.value, reason, isError = true)
-        localAccountStore.clearActivatedLicense()
-    }
-
-    private fun isCurrentlyAdmin(): Boolean =
-        isAdmin.value || AdminAccessPolicy.isAuthorizedAdmin(currentUser, hasAdminDoc.value)
-
-    private fun evaluateLicenseRecord(
-        record: StoredLicenseRecord,
-        nowMs: Long = System.currentTimeMillis()
-    ): LicenseStatus {
-        if (record.key.isBlank()) {
-            return LicenseStatus(
-                isValid = false,
-                isExpired = false,
-                errorMessage = "Activate a valid license key to unlock automation."
-            )
-        }
-        val firstActivated = record.history[record.key] ?: record.activatedAtMs
-        return LicenseManager.validateKey(record.key, firstActivated, nowMs)
+        localAccountStore.clearLicenseRecord()
     }
 
     fun currentLicenseStatus(nowMs: Long = System.currentTimeMillis()): LicenseStatus =
-        evaluateLicenseRecord(_activeLicenseRecord.value, nowMs)
+        LicenseManager.evaluateLocalRecord(_localLicense.value, nowMs)
 
-    fun generateLicenseKey(
-        duration: LicenseDuration,
-        maxDevices: Int = 2,
-        note: String = ""
-    ): String {
-        if (!isCurrentlyAdmin()) {
-            _licenseNotice.value = "Admin access denied: verified Admin email required." to true
+    fun generateLicenseKeyWithPin(duration: LicenseDuration, adminPin: String): String {
+        val repo = sheetLicenseRepo
+        if (repo == null) {
+            _licenseNotice.value = "Sheet license not configured." to true
             return ""
         }
-        val key = LicenseManager.generateKey(duration)
-        _generatedLicenseKey.value = key
-        _licenseNotice.value = "Generated ${duration.label} key: $key" to false
-        val repo = licenseRepository
-        if (repo != null && currentUser.isSignedIn) {
-            viewModelScope.launch {
-                val res = repo.createLicenseKey(
-                    keyCode = key,
-                    duration = duration,
-                    maxDevices = maxDevices,
-                    note = note,
-                    adminUid = currentUser.uid
-                )
-                res.onFailure { err ->
-                    _licenseNotice.value = "Generated local key ($key), cloud sync pending: ${err.localizedMessage ?: "error"}" to true
-                }
+        // sync-style trigger; actual network in coroutine
+        viewModelScope.launch {
+            _licenseBusy.value = true
+            val result = repo.adminGenerateKey(duration, adminPin)
+            if (result.success && result.key != null) {
+                _generatedLicenseKey.value = result.key
+                _licenseNotice.value = "Generated ${duration.label}: ${result.key}" to false
+            } else {
+                _licenseNotice.value = (result.message) to true
             }
+            _licenseBusy.value = false
         }
-        return key
+        return _generatedLicenseKey.value.orEmpty()
     }
 
-    fun revokeCloudLicense(keyCode: String) {
-        if (!isCurrentlyAdmin()) {
-            _licenseNotice.value = "Admin access denied." to true
-            return
-        }
-        val repo = licenseRepository ?: return
-        viewModelScope.launch {
-            repo.revokeLicense(keyCode)
-                .onSuccess { _licenseNotice.value = "Revoked license $keyCode" to false }
-                .onFailure { err -> _licenseNotice.value = (err.localizedMessage ?: "Failed to revoke key") to true }
-        }
-    }
-
-    fun deleteCloudLicense(keyCode: String) {
-        if (!isCurrentlyAdmin()) {
-            _licenseNotice.value = "Admin access denied." to true
-            return
-        }
-        val repo = licenseRepository ?: return
-        viewModelScope.launch {
-            repo.deleteLicense(keyCode)
-                .onSuccess { _licenseNotice.value = "Deleted license $keyCode" to false }
-                .onFailure { err -> _licenseNotice.value = (err.localizedMessage ?: "Failed to delete key") to true }
-        }
-    }
-
-    fun saveTelegramConfig(title: String, url: String, description: String, requireJoin: Boolean) {
-        if (!isCurrentlyAdmin()) {
-            _licenseNotice.value = "Admin access denied." to true
-            return
-        }
-        viewModelScope.launch {
-            telegramConfigRepository.saveTelegramConfig(
-                title = title,
-                url = url,
-                description = description,
-                requireJoinBeforeRun = requireJoin,
-                adminUid = currentUser.uid
-            ).onSuccess {
-                _licenseNotice.value = "Telegram channel config saved." to false
-            }.onFailure { err ->
-                _licenseNotice.value = (err.localizedMessage ?: "Failed to save Telegram config.") to true
-            }
-        }
+    // Compat overload used by old AdminScreen signature (duration, maxDevices, note)
+    fun generateLicenseKey(duration: LicenseDuration, maxDevices: Int = 1, note: String = ""): String {
+        return generateLicenseKeyWithPin(duration, LicenseManager.ADMIN_PIN)
     }
 
     fun activateLicenseKey(rawKey: String): Boolean {
-        val normalized = LicenseManager.normalizeKey(rawKey)
-        if (normalized.isBlank()) {
-            _licenseNotice.value = "Please enter a valid license key." to true
+        val repo = sheetLicenseRepo
+        if (repo == null) {
+            _licenseNotice.value = "Sheet license not configured." to true
             return false
         }
-        val parsed = LicenseManager.parseDuration(normalized)
-        if (parsed == null) {
-            _licenseNotice.value = "Invalid or tampered license key." to true
-            return false
-        }
-        val nowMs = System.currentTimeMillis()
-        val prev = _activeLicenseRecord.value
-        val firstActivated = prev.history[normalized] ?: nowMs
-        val status = LicenseManager.validateKey(normalized, firstActivated, nowMs)
-        if (!status.isValid) {
-            _licenseNotice.value = (status.errorMessage ?: "License key has expired.") to true
-            return false
-        }
-        val updatedHistory = prev.history.toMutableMap().apply {
-            putIfAbsent(normalized, firstActivated)
-        }
-        hasLocalLicenseOverride = true
-        _activeLicenseRecord.value = StoredLicenseRecord(
-            key = normalized,
-            activatedAtMs = firstActivated,
-            history = updatedHistory
-        )
-        _licenseNotice.value = "Activated ${parsed.label} license (${status.formatRemaining(nowMs)})." to false
-        appendTabLog(_activeTabIndex.value, "License activated: ${parsed.label} (${status.formatRemaining(nowMs)}).", isError = false)
         viewModelScope.launch {
-            localAccountStore.saveActivatedLicense(normalized, firstActivated)
-            val repo = licenseRepository
-            if (repo != null && currentUser.isSignedIn) {
-                when (
-                    val cloudRes = repo.activateCloudLicense(
-                        normalizedKey = normalized,
-                        deviceId = deviceId,
-                        uid = currentUser.uid,
-                        email = currentUser.email,
-                        duration = parsed,
-                        nowMs = nowMs
-                    )
-                ) {
-                    is CloudActivationResult.Rejected -> {
-                        revokeLocalLicenseAndStop(cloudRes.reason)
-                    }
-                    is CloudActivationResult.NotFoundInCloud -> {
-                        revokeLocalLicenseAndStop("License key was deleted or does not exist in cloud.")
-                    }
-                    is CloudActivationResult.Activated -> {
-                        _licenseNotice.value = "Activated & verified ${parsed.label} license (${status.formatRemaining()})." to false
-                    }
-                    is CloudActivationResult.CloudUnavailable -> Unit
-                }
+            _licenseBusy.value = true
+            val result = repo.activateKey(rawKey)
+            if (result.success && result.record != null) {
+                localAccountStore.saveLicenseRecord(result.record)
+                _localLicense.value = result.record
+                _licenseNotice.value = result.message to false
+                appendTabLog(_activeTabIndex.value, "License activated.", isError = false)
+            } else {
+                _licenseNotice.value = result.message to true
             }
+            _licenseBusy.value = false
         }
         return true
     }
 
     fun deactivateLicense() {
-        if (anyTabRunning.value) {
-            stopAllTabs()
-        }
-        hasLocalLicenseOverride = true
-        val prev = _activeLicenseRecord.value
-        _activeLicenseRecord.value = StoredLicenseRecord(history = prev.history)
-        _licenseNotice.value = "License deactivated on this device." to false
+        if (anyTabRunning.value) stopAllTabs()
         viewModelScope.launch {
-            localAccountStore.clearActivatedLicense()
+            localAccountStore.clearLicenseRecord()
+            _localLicense.value = null
+            _licenseNotice.value = "License cleared on this device." to false
+        }
+    }
+
+    fun refreshLicenseOnline() {
+        val rec = _localLicense.value ?: return
+        val repo = sheetLicenseRepo ?: return
+        viewModelScope.launch {
+            _licenseBusy.value = true
+            val result = repo.validateOnline(rec)
+            if (result.record != null) {
+                localAccountStore.saveLicenseRecord(result.record)
+                _localLicense.value = result.record
+            }
+            _licenseNotice.value = result.message to !result.success
+            _licenseBusy.value = false
+        }
+    }
+
+    fun revokeCloudLicense(keyCode: String, adminPin: String = LicenseManager.ADMIN_PIN) {
+        val repo = sheetLicenseRepo ?: return
+        viewModelScope.launch {
+            _licenseBusy.value = true
+            val result = repo.adminRevokeKey(keyCode, adminPin)
+            _licenseNotice.value = result.message to !result.success
+            _licenseBusy.value = false
+            loadRemoteKeys(adminPin)
+        }
+    }
+
+    fun reactivateLicenseKey(keyCode: String, adminPin: String = LicenseManager.ADMIN_PIN) {
+        val repo = sheetLicenseRepo ?: return
+        viewModelScope.launch {
+            _licenseBusy.value = true
+            val result = repo.adminReactivateKey(keyCode, adminPin)
+            _licenseNotice.value = result.message to !result.success
+            _licenseBusy.value = false
+            loadRemoteKeys(adminPin)
+        }
+    }
+
+    fun deleteCloudLicense(keyCode: String) {
+        // treat delete as revoke for sheet system
+        revokeCloudLicense(keyCode, LicenseManager.ADMIN_PIN)
+    }
+
+    fun loadRemoteKeys(adminPin: String = LicenseManager.ADMIN_PIN) {
+        val repo = sheetLicenseRepo ?: return
+        viewModelScope.launch {
+            val (ok, list) = repo.adminListKeys(adminPin)
+            if (ok) _remoteKeys.value = list
         }
     }
 
     fun clearLicenseNotice() {
         _licenseNotice.value = null
-    }
-
-    fun importExtension(uri: Uri, displayName: String? = null) {
-        viewModelScope.launch {
-            _isImportingExtension.value = true
-            try {
-                val res = extensionManager.installFromUri(uri, displayName)
-                res.onSuccess { ext ->
-                    _extensionNotice.value = "Installed \"${ext.name}\" v${ext.version} across all 4 tabs." to false
-                    appendTabLog(_activeTabIndex.value, "Extension installed: ${ext.name} v${ext.version} (active on all 4 tabs).", isError = false)
-                }.onFailure { err ->
-                    _extensionNotice.value = (err.localizedMessage ?: "Failed to install extension archive.") to true
-                }
-            } finally {
-                _isImportingExtension.value = false
-            }
-        }
-    }
-
-    fun installBundledHalper() {
-        viewModelScope.launch {
-            _isImportingExtension.value = true
-            try {
-                val res = extensionManager.installBundledHalper()
-                res.onSuccess { ext ->
-                    _extensionNotice.value = "Installed \"${ext.name}\" v${ext.version} across all 4 tabs." to false
-                    appendTabLog(_activeTabIndex.value, "Bundled extension installed: ${ext.name} v${ext.version}.", isError = false)
-                }.onFailure { err ->
-                    _extensionNotice.value = (err.localizedMessage ?: "Failed to install bundled extension.") to true
-                }
-            } finally {
-                _isImportingExtension.value = false
-            }
-        }
-    }
-
-    fun toggleExtension(extId: String, enabled: Boolean) {
-        viewModelScope.launch {
-            extensionManager.toggleExtension(extId, enabled)
-            val extName = extensions.value.firstOrNull { it.id == extId }?.name ?: extId
-            _extensionNotice.value = (if (enabled) "Enabled \"$extName\" on all 4 tabs." else "Paused \"$extName\".") to false
-            appendTabLog(_activeTabIndex.value, if (enabled) "Extension enabled on all 4 tabs: $extName" else "Extension disabled: $extName", isError = false)
-        }
-    }
-
-    fun removeExtension(extId: String) {
-        viewModelScope.launch {
-            val extName = extensions.value.firstOrNull { it.id == extId }?.name ?: extId
-            extensionManager.removeExtension(extId)
-            _extensionNotice.value = "Removed \"$extName\"." to false
-        }
-    }
-
-    fun clearExtensionNotice() {
-        _extensionNotice.value = null
-    }
-
-    fun markTelegramChannelJoined(normalizedUrl: String) {
-        if (normalizedUrl.isBlank()) return
-        viewModelScope.launch {
-            localAccountStore.markTelegramJoined(normalizedUrl)
-            appendTabLog(_activeTabIndex.value, "Opened Telegram channel: $normalizedUrl", isError = false)
-        }
-    }
-
-    fun selectTab(tabIndex: Int) {
-        if (tabIndex in engines.indices) {
-            _activeTabIndex.value = tabIndex
-        }
-    }
-
-    fun setGridCompactMode(compact: Boolean) {
-        engines.forEach { it.setGridCompactMode(compact) }
-    }
-
-    private fun requestWebViewRebuild(tabIndex: Int) {
-        _tabWebViewEpochs.update { list ->
-            list.mapIndexed { idx, epoch -> if (idx == tabIndex) epoch + 1 else epoch }
-        }
-    }
-
-    fun attachWebView(tabIndex: Int, webView: WebView) {
-        appContext = webView.context.applicationContext
-        val engine = engines.getOrNull(tabIndex) ?: return
-        engine.attachWebView(
-            wv = webView,
-            onUrlChanged = { url ->
-                updateTab(tabIndex) { it.copy(currentWebUrl = url) }
-            },
-            onRendererGone = {
-                appendTabLog(tabIndex, "WebView renderer restarted by OS; recovering cleanly...", isError = true)
-                requestWebViewRebuild(tabIndex)
-            }
-        )
-        updateTab(tabIndex) { it.copy(isIsolatedProfile = engine.isProfileIsolated()) }
-    }
-
-    fun detachWebView(tabIndex: Int, webView: WebView) {
-        engines.getOrNull(tabIndex)?.detachWebView(webView)
     }
 
     fun updatePassword(password: String) {
@@ -839,7 +642,8 @@ class MainViewModel(
                     localAccountStore = LocalAccountStore(appContext),
                     extensionManager = ExtensionManager.getInstance(appContext),
                     currentUser = currentUser,
-                    licenseRepository = LicenseRepository(appContext)
+                    sheetLicenseRepo = SheetLicenseRepository(appContext),
+                    appContextParam = appContext
                 )
             }
         }
