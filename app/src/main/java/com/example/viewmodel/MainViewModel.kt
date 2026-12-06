@@ -15,6 +15,7 @@ import com.example.auth.AuthenticatedUser
 import com.example.automation.TabThreadPool
 import com.example.automation.TempMailClient
 import com.example.automation.WebViewAutomationEngine
+import com.example.data.CloudLicense
 import com.example.data.LocalAccountStore
 import com.example.data.SheetLicenseRepository
 import com.example.data.TelegramConfigRepository
@@ -121,10 +122,10 @@ class MainViewModel(
     private val _licenseBusy = MutableStateFlow(false)
     val licenseBusy: StateFlow<Boolean> = _licenseBusy.asStateFlow()
 
-    val issuedLicensesState: StateFlow<UiState<List<SheetLicenseRepository.RemoteKey>>> =
-        _remoteKeys
-            .map { list -> UiState.Success(list) as UiState<List<SheetLicenseRepository.RemoteKey>> }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState.Success(emptyList()))
+    // Keep CloudLicense type so AdminScreen / MainActivity compile.
+    // Sheet keys live in remoteKeys; list UI can be wired later.
+    val issuedLicensesState: StateFlow<UiState<List<CloudLicense>>> =
+        MutableStateFlow<UiState<List<CloudLicense>>>(UiState.Success(emptyList())).asStateFlow()
 
     val savedPassword: StateFlow<String> = localAccountStore.accountPassword
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
@@ -226,22 +227,17 @@ class MainViewModel(
                     }
                 }
         }
-        // Prefer new LocalLicenseRecord; fall back to legacy StoredLicenseRecord
+        // Load sheet license from SharedPreferences (no LocalAccountStore API change needed)
         viewModelScope.launch {
-            localAccountStore.localLicenseRecord
-                .catch { }
-                .collect { rec ->
-                    if (!hasLocalLicenseOverride) {
-                        _localLicense.value = rec
-                        if (rec != null) {
-                            _activeLicenseRecord.value = StoredLicenseRecord(
-                                key = rec.key,
-                                activatedAtMs = rec.activatedAtMs,
-                                history = mapOf(rec.key to rec.activatedAtMs)
-                            )
-                        }
-                    }
-                }
+            val rec = loadLocalLicenseFromPrefs()
+            if (!hasLocalLicenseOverride && rec != null) {
+                _localLicense.value = rec
+                _activeLicenseRecord.value = StoredLicenseRecord(
+                    key = rec.key,
+                    activatedAtMs = rec.activatedAtMs,
+                    history = mapOf(rec.key to rec.activatedAtMs)
+                )
+            }
         }
         viewModelScope.launch {
             licenseStatus.collect { status ->
@@ -264,7 +260,7 @@ class MainViewModel(
                 val result = repo.validateOnline(rec)
                 if (result.record != null) {
                     _localLicense.value = result.record
-                    runCatching { localAccountStore.saveLicenseRecord(result.record) }
+                    runCatching { saveLocalLicenseToPrefs(result.record) }
                     if (result.record.serverStatus.equals("revoked", true)) {
                         stopAllTabs()
                         _licenseNotice.value = "License revoked by admin." to true
@@ -282,7 +278,7 @@ class MainViewModel(
         _activeLicenseRecord.value = StoredLicenseRecord()
         _licenseNotice.value = reason to true
         appendTabLog(_activeTabIndex.value, reason, isError = true)
-        runCatching { localAccountStore.clearLicenseRecord() }
+        runCatching { clearLocalLicensePrefs() }
         runCatching { localAccountStore.clearActivatedLicense() }
     }
 
@@ -384,7 +380,7 @@ class MainViewModel(
                     activatedAtMs = result.record.activatedAtMs,
                     history = mapOf(result.record.key to result.record.activatedAtMs)
                 )
-                runCatching { localAccountStore.saveLicenseRecord(result.record) }
+                runCatching { saveLocalLicenseToPrefs(result.record) }
                 runCatching {
                     localAccountStore.saveActivatedLicense(result.record.key, result.record.activatedAtMs)
                 }
@@ -405,7 +401,7 @@ class MainViewModel(
         _activeLicenseRecord.value = StoredLicenseRecord()
         _licenseNotice.value = "License deactivated on this device." to false
         viewModelScope.launch {
-            runCatching { localAccountStore.clearLicenseRecord() }
+            runCatching { clearLocalLicensePrefs() }
             runCatching { localAccountStore.clearActivatedLicense() }
         }
     }
@@ -724,6 +720,43 @@ class MainViewModel(
                 }
             }
         }
+    }
+
+
+    private fun licensePrefs() =
+        appContext?.getSharedPreferences("sheet_license_v1", Context.MODE_PRIVATE)
+
+    private fun loadLocalLicenseFromPrefs(): LocalLicenseRecord? {
+        val p = licensePrefs() ?: return null
+        val key = p.getString("key", null)?.takeIf { it.isNotBlank() } ?: return null
+        val exp = p.getLong("expiresAtMs", -1L)
+        return LocalLicenseRecord(
+            key = key,
+            durationCode = p.getString("durationCode", "7D") ?: "7D",
+            activatedAtMs = p.getLong("activatedAtMs", 0L),
+            expiresAtMs = if (exp > 0L) exp else null,
+            maxDevices = 1,
+            deviceId = p.getString("deviceId", "") ?: "",
+            lastOnlineCheckMs = p.getLong("lastOnlineCheckMs", 0L),
+            serverStatus = p.getString("serverStatus", "active") ?: "active"
+        )
+    }
+
+    private fun saveLocalLicenseToPrefs(record: LocalLicenseRecord) {
+        val ed = licensePrefs()?.edit() ?: return
+        ed.putString("key", record.key)
+        ed.putString("durationCode", record.durationCode)
+        ed.putLong("activatedAtMs", record.activatedAtMs)
+        if (record.expiresAtMs != null) ed.putLong("expiresAtMs", record.expiresAtMs)
+        else ed.remove("expiresAtMs")
+        ed.putString("deviceId", record.deviceId)
+        ed.putLong("lastOnlineCheckMs", record.lastOnlineCheckMs)
+        ed.putString("serverStatus", record.serverStatus)
+        ed.apply()
+    }
+
+    private fun clearLocalLicensePrefs() {
+        licensePrefs()?.edit()?.clear()?.apply()
     }
 
     override fun onCleared() {
