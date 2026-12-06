@@ -10,7 +10,6 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.auth.AdminAccessPolicy
 import com.example.auth.AuthenticatedUser
 import com.example.automation.TabThreadPool
 import com.example.automation.TempMailClient
@@ -24,7 +23,6 @@ import com.example.license.LicenseDuration
 import com.example.license.LicenseManager
 import com.example.license.LicenseStatus
 import com.example.license.LocalLicenseRecord
-import com.example.license.StoredLicenseRecord
 import com.example.model.AutomationLogEntry
 import com.example.model.AutomationStep
 import com.example.model.Country2Fa
@@ -32,7 +30,6 @@ import com.example.model.RunnerTabUiState
 import com.example.model.SavedAccountRecord
 import com.example.model.TelegramChannelConfig
 import com.example.model.UiState
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -42,15 +39,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
@@ -67,7 +60,6 @@ class MainViewModel(
     private val sheetLicenseRepo: SheetLicenseRepository? = null,
     appContextParam: Context? = null
 ) : ViewModel() {
-
 
     private val _activeTabIndex = MutableStateFlow(0)
     val activeTabIndex: StateFlow<Int> = _activeTabIndex.asStateFlow()
@@ -113,7 +105,7 @@ class MainViewModel(
         )
     }
 
-    // PIN-based admin: tab always visible; actions gated by PIN inside AdminScreen
+    // Admin access is always true (UI will ask for PIN to perform actions)
     val isAdmin: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
 
     private val _remoteKeys = MutableStateFlow<List<SheetLicenseRepository.RemoteKey>>(emptyList())
@@ -177,6 +169,7 @@ class MainViewModel(
     private val _generatedLicenseKey = MutableStateFlow<String?>(null)
     val generatedLicenseKey: StateFlow<String?> = _generatedLicenseKey.asStateFlow()
 
+    // In-memory license record instead of relying on LocalAccountStore
     private val _localLicense = MutableStateFlow<LocalLicenseRecord?>(null)
 
     private val licenseTickerMs = flow {
@@ -198,9 +191,7 @@ class MainViewModel(
     )
 
     init {
-        if (appContextParam != null) {
-            appContext = appContextParam
-        }
+        appContext = appContextParam
         sharedTempMailClient.setProxyEnabled(false)
         viewModelScope.launch {
             extensionManager.ensureDefaultExtensionsSeeded()
@@ -223,14 +214,7 @@ class MainViewModel(
                     }
                 }
         }
-        // Load sheet license from disk
-        viewModelScope.launch {
-            localAccountStore.localLicenseRecord
-                .catch { }
-                .collect { rec ->
-                    _localLicense.value = rec
-                }
-        }
+        
         // Auto-stop when license becomes invalid
         viewModelScope.launch {
             licenseStatus.collect { status ->
@@ -242,20 +226,22 @@ class MainViewModel(
                 }
             }
         }
+        
+        // Initial load of remote keys
         viewModelScope.launch {
             loadRemoteKeys(LicenseManager.ADMIN_PIN)
         }
-        // Fast online poll (~2s) so admin revoke hits quickly
+        
+        // Fast online poll (~5s)
         viewModelScope.launch {
             while (true) {
-                delay(2000L)
+                delay(5000L)
                 val rec = _localLicense.value ?: continue
                 if (rec.key.isBlank()) continue
                 val repo = sheetLicenseRepo ?: continue
                 val result = repo.validateOnline(rec)
                 if (result.record != null) {
                     _localLicense.value = result.record
-                    localAccountStore.saveLicenseRecord(result.record)
                     if (result.record.serverStatus.equals("revoked", true)) {
                         stopAllTabs()
                         _licenseNotice.value = "License revoked by admin." to true
@@ -264,14 +250,6 @@ class MainViewModel(
                 }
             }
         }
-    }
-
-    private suspend fun revokeLocalLicenseAndStop(reason: String) {
-        stopAllTabs()
-        _localLicense.value = null
-        _licenseNotice.value = reason to true
-        appendTabLog(_activeTabIndex.value, reason, isError = true)
-        localAccountStore.clearLicenseRecord()
     }
 
     fun currentLicenseStatus(nowMs: Long = System.currentTimeMillis()): LicenseStatus =
@@ -283,13 +261,13 @@ class MainViewModel(
             _licenseNotice.value = "Sheet license not configured." to true
             return ""
         }
-        // sync-style trigger; actual network in coroutine
         viewModelScope.launch {
             _licenseBusy.value = true
             val result = repo.adminGenerateKey(duration, adminPin)
             if (result.success && result.key != null) {
                 _generatedLicenseKey.value = result.key
                 _licenseNotice.value = "Generated ${duration.label}: ${result.key}" to false
+                loadRemoteKeys(adminPin)
             } else {
                 _licenseNotice.value = (result.message) to true
             }
@@ -298,7 +276,6 @@ class MainViewModel(
         return _generatedLicenseKey.value.orEmpty()
     }
 
-    // Compat overload used by old AdminScreen signature (duration, maxDevices, note)
     fun generateLicenseKey(duration: LicenseDuration, maxDevices: Int = 1, note: String = ""): String {
         return generateLicenseKeyWithPin(duration, LicenseManager.ADMIN_PIN)
     }
@@ -313,7 +290,6 @@ class MainViewModel(
             _licenseBusy.value = true
             val result = repo.activateKey(rawKey)
             if (result.success && result.record != null) {
-                localAccountStore.saveLicenseRecord(result.record)
                 _localLicense.value = result.record
                 _licenseNotice.value = result.message to false
                 appendTabLog(_activeTabIndex.value, "License activated.", isError = false)
@@ -327,26 +303,8 @@ class MainViewModel(
 
     fun deactivateLicense() {
         if (anyTabRunning.value) stopAllTabs()
-        viewModelScope.launch {
-            localAccountStore.clearLicenseRecord()
-            _localLicense.value = null
-            _licenseNotice.value = "License cleared on this device." to false
-        }
-    }
-
-    fun refreshLicenseOnline() {
-        val rec = _localLicense.value ?: return
-        val repo = sheetLicenseRepo ?: return
-        viewModelScope.launch {
-            _licenseBusy.value = true
-            val result = repo.validateOnline(rec)
-            if (result.record != null) {
-                localAccountStore.saveLicenseRecord(result.record)
-                _localLicense.value = result.record
-            }
-            _licenseNotice.value = result.message to !result.success
-            _licenseBusy.value = false
-        }
+        _localLicense.value = null
+        _licenseNotice.value = "License cleared on this device." to false
     }
 
     fun revokeCloudLicense(keyCode: String, adminPin: String = LicenseManager.ADMIN_PIN) {
@@ -372,7 +330,6 @@ class MainViewModel(
     }
 
     fun deleteCloudLicense(keyCode: String) {
-        // treat delete as revoke for sheet system
         revokeCloudLicense(keyCode, LicenseManager.ADMIN_PIN)
     }
 
@@ -622,7 +579,7 @@ class MainViewModel(
         fun resolveDeviceId(context: Context): String {
             val raw = Settings.Secure.getString(
                 context.applicationContext.contentResolver,
-                Settings.Secure.ANDROID_ID
+                Settings.ANDROID_ID
             ) ?: "android-unknown"
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(raw.toByteArray(Charsets.UTF_8))
